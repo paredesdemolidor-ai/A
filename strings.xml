@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Fisch Bot</string>
+    <string name="a11y_desc">Permite ao Fisch Bot executar toques e gestos no jogo para automatizar a pesca. Nenhum dado sai do aparelho.</string>
+</resources>

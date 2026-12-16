@@ -58,8 +58,9 @@ object Cfg {
         Def("hold", "Tempo de segurar o arremesso (ms)", 500, 3000, 1300),
         Def("shakeDelay", "Delay entre cliques no Agitar (ms)", 40, 400, 80),
         Def("strength", "Sensibilidade / força do toque no minigame (%)", 20, 250, 100),
+        Def("mode", "Modo do toque no minigame (1 = pulsos, 0 = segurar [experimental])", 0, 1, 1),
         Def("bias", "Equilíbrio do toque em repouso (%)", 30, 70, 50),
-        Def("fps", "Limite de FPS da leitura (sobe p/ 20 só no minigame)", 5, 15, 10),
+        Def("fps", "Limite de FPS da leitura de tela", 5, 15, 10),
         Def("tol", "Tolerância de cor da detecção", 0, 40, 15),
         Def("castX", "Botão de pesca: posição X (% da largura)", 50, 98, 82),
         Def("castY", "Botão de pesca: posição Y (% da altura)", 30, 95, 70),
@@ -112,15 +113,19 @@ private fun lum(c: Int) = (cr(c) * 3 + cg(c) * 6 + cb(c)) / 10
 private fun isWhite(c: Int, m: Int) = cr(c) >= m && cg(c) >= m && cb(c) >= m
 private fun sq(v: Int) = v * v
 
+/** A caixa do minigame fica vermelha/marrom quando o peixe está fora dela. */
+private fun isRed(c: Int) = cr(c) >= 85 && cr(c) - cg(c) >= 28 && cr(c) - cb(c) >= 22
+
 /** Maior sequência de pixels brancos na linha y (une buracos de até `gap` px). Retorna [ini, fim] ou [-1,-1]. */
-private fun whiteRun(p: Px, y: Int, xa: Int, xb: Int, wm: Int, gap: Int): IntArray {
+private fun whiteRun(p: Px, y: Int, xa: Int, xb: Int, wm: Int, gap: Int, box: Boolean = false): IntArray {
     var s = -1
     var last = -1
     var bs = -1
     var be = -1
     var x = xa
     while (x <= xb) {
-        if (isWhite(p.at(x, y), wm)) {
+        val c = p.at(x, y)
+        if (isWhite(c, wm) || (box && isRed(c))) {
             if (s < 0) s = x
             last = x
         } else if (s >= 0 && x - last > gap) {
@@ -158,8 +163,8 @@ object Vision {
         val minRun = (0.10f * H).toInt()
         val maxRun = (0.70f * H).toInt()
         val gap = (0.035f * H).toInt()
-        val xa = cx - (0.42f * H).toInt()
-        val xb = cx + (0.42f * H).toInt()
+        val xa = cx - (0.44f * H).toInt()
+        val xb = cx + (0.44f * H).toInt()
 
         // 1) acha a linha do topo da caixa branca (varredura vertical na ROI)
         var y = (0.76f * H).toInt()
@@ -167,7 +172,7 @@ object Vision {
         var yf = -1
         var run = intArrayOf(-1, -1)
         while (y <= yEnd) {
-            val rr = whiteRun(p, y, xa, xb, wm, gap)
+            val rr = whiteRun(p, y, xa, xb, wm, gap, true)
             if (rr[0] >= 0 && (rr[1] - rr[0]) in minRun..maxRun) { yf = y; run = rr; break }
             y += 2
         }
@@ -175,13 +180,15 @@ object Vision {
 
         // 2) re-mede as bordas um pouco abaixo (evita os cantos arredondados)
         val yr = yf + max(3, H / 180)
-        val r2 = whiteRun(p, yr, xa, xb, wm, gap)
+        val r2 = whiteRun(p, yr, xa, xb, wm, gap, true)
         val l = if (r2[0] >= 0) r2[0] else run[0]
         val r = if (r2[0] >= 0) r2[1] else run[1]
 
         // 3) corpo da caixa: a borda branca da hotbar é só uma linha fina, a caixa tem altura
         val yb = yf + (0.03f * H).toInt()
-        if (!isWhite(p.at(l + 8, yb), wm - 10) && !isWhite(p.at(r - 8, yb), wm - 10)) return null
+        val c1 = p.at(l + 8, yb)
+        val c2 = p.at(r - 8, yb)
+        if (!(isWhite(c1, wm - 10) || isRed(c1)) && !(isWhite(c2, wm - 10) || isRed(c2))) return null
 
         // 4) trilha escura dos dois lados (só na detecção estrita; dentro do minigame é dispensada)
         if (strict) {
@@ -227,7 +234,7 @@ object Vision {
         }
 
         fun cand(c: Int, px: Int): Boolean {
-            if (px in (l + 3)..(r - 3)) return !isWhite(c, wm - 15)
+            if (px in (l + 3)..(r - 3)) return !(isWhite(c, wm - 15) || isRed(c))
             if (px < l - 3 || px > r + 3) {
                 val mx = max(cr(c), max(cg(c), cb(c)))
                 val mn = min(cr(c), min(cg(c), cb(c)))
@@ -594,28 +601,37 @@ object Bot {
     }
 
     /**
-     * Controle com previsão: segura o dedo se o peixe (já corrigido pela velocidade relativa)
-     * estiver à direita do centro da caixa, solta se estiver à esquerda. Segurar = caixa vai p/ direita.
+     * Modo 1 (padrão): pulsos de toque proporcionais ao erro, igual à versão que acompanhava o peixe.
+     * Modo 0 (experimental): segura o dedo com traço contínuo.
      */
     private fun control(b: BarInfo, now: Long, s: BotService) {
         val bw = max(1f, (b.r - b.l).toFloat())
         val bc = (b.l + b.r) / 2f
         if (b.marker >= 0) { fishLast = b.marker.toFloat(); fishAge = 0 } else fishAge++
         val fish = if (fishLast >= 0f) fishLast else bc
-        val dt = ((now - pT) / 1000f).coerceIn(0.02f, 0.3f)
+        val dt = ((now - pT) / 1000f).coerceIn(0.03f, 0.3f)
         if (pT != 0L) {
-            vB = 0.5f * vB + 0.5f * ((bc - pBc) / bw / dt)
-            vF = 0.5f * vF + 0.5f * ((fish - pFish) / bw / dt)
+            vB = 0.6f * vB + 0.4f * ((bc - pBc) / bw / dt)
+            vF = 0.6f * vF + 0.4f * ((fish - pFish) / bw / dt)
         }
         pBc = bc
         pFish = fish
         pT = now
         val k = Cfg["strength"] / 100f
-        val look = 0.18f * k                       // segundos de antecipação
-        val thr = (50 - Cfg["bias"]) / 100f        // equilíbrio: desloca o ponto de troca
-        val ep = (fish - bc) / bw + look * (vF - vB)
-        val want = fishAge <= 8 && ep > thr
-        s.setHold(want, realW * 0.68f, realH * 0.33f)
+        val bias = Cfg["bias"] / 100f
+
+        if (Cfg["mode"] == 0) {
+            val look = 0.18f * k
+            val thr = (50 - Cfg["bias"]) / 100f
+            val ep = (fish - bc) / bw + look * (vF - vB)
+            s.setHold(fishAge <= 8 && ep > thr, realW * 0.68f, realH * 0.33f)
+        } else {
+            val duty = if (fishAge > 8) bias
+            else (bias + (1.4f * (fish - bc) / bw + 0.35f * (vF - vB)) * k).coerceIn(0f, 1f)
+            val period = 1000f / max(1, Cfg["fps"])
+            val ms = (duty * period).toLong()
+            if (ms >= 15) s.tap(realW * 0.5f, realH * 0.40f, if (duty > 0.93f) (period + 30).toLong() else ms)
+        }
     }
 
     @Synchronized fun onFrame(p: Px?, now: Long) {
@@ -1262,7 +1278,7 @@ class CaptureService : Service() {
             } catch (e: Throwable) {
                 Bot.status = "Erro: ${e.javaClass.simpleName}"
             }
-            val fpsNow = if (Bot.fast) max(20, Cfg["fps"]) else max(1, Cfg["fps"])
+            val fpsNow = max(1, Cfg["fps"])
             val interval = 1000L / fpsNow
             val delay = max(10L, interval - (SystemClock.uptimeMillis() - t0))
             h?.postDelayed(this, if (Bot.playing || Bot.debug) delay else 250L)

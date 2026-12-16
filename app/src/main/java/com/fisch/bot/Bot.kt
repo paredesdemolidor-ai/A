@@ -59,7 +59,7 @@ object Cfg {
         Def("shakeDelay", "Delay entre cliques no Agitar (ms)", 40, 400, 80),
         Def("strength", "Sensibilidade / força do toque no minigame (%)", 20, 250, 100),
         Def("bias", "Equilíbrio do toque em repouso (%)", 30, 70, 50),
-        Def("fps", "Limite de FPS da leitura de tela", 5, 15, 10),
+        Def("fps", "Limite de FPS da leitura (sobe p/ 20 só no minigame)", 5, 15, 10),
         Def("tol", "Tolerância de cor da detecção", 0, 40, 15),
         Def("castX", "Botão de pesca: posição X (% da largura)", 50, 98, 82),
         Def("castY", "Botão de pesca: posição Y (% da altura)", 30, 95, 70),
@@ -352,7 +352,7 @@ object Vision {
         val fy = (Cfg["castY"] / 100f * H).toInt()
         val jx = fx + (0.146f * H).toInt()
         val jy = fy + (0.153f * H).toInt()
-        val er = (0.55f * R).toInt()
+        val er = (0.9f * R).toInt()
 
         var bx = -1
         var by = -1
@@ -366,6 +366,7 @@ object Vision {
             var x = x0
             while (x <= x1) {
                 val skip = (hasEx && x in ex0..ex1 && y in ey0..ey1) ||
+                    (x > W - (0.28f * H).toInt() && y > (0.70f * H).toInt()) ||
                     sq(x - fx) + sq(y - fy) < er * er ||
                     sq(x - jx) + sq(y - jy) < er * er
                 if (!skip) {
@@ -455,6 +456,15 @@ object Bot {
     private var lastSeen = 0L
     private var lastFill = 0f
     private var noSel = 0
+    private var lastTapX = -1
+    private var lastTapY = -1
+    private var sameCnt = 0
+    private var blX = -1
+    private var blY = -1
+    private var blUntil = 0L
+
+    /** true durante o minigame: a leitura sobe para 20 FPS (só lê a barra, é leve). */
+    val fast: Boolean get() = playing && st == MINI
 
     // estado do controlador do minigame
     private var pBc = 0f
@@ -476,6 +486,7 @@ object Bot {
     @Synchronized fun stop() {
         playing = false
         status = "Pausado"
+        BotService.inst?.releaseHold()
     }
 
     @Synchronized fun castDone() {
@@ -483,6 +494,8 @@ object Bot {
             st = SHAKE
             since = SystemClock.uptimeMillis()
             nextTap = since + 250
+            lastTapX = -1
+            sameCnt = 0
             status = "Aguardando agitar"
         }
     }
@@ -516,11 +529,12 @@ object Bot {
         if (px < (0.26f * H).toInt() && py < (0.42f * H).toInt()) return true
         if (px < (0.20f * H).toInt() && py > (0.75f * H).toInt()) return true
         if (py >= (0.83f * H).toInt()) return true
+        if (px >= W - (0.19f * H).toInt() && py >= (0.74f * H).toInt()) return true // clima / nível / moedas
         if (abs(px - cx) <= (0.43f * H).toInt() && py >= (0.665f * H).toInt()) return true
         val fx = Cfg["castX"] / 100f * W
         val fy = Cfg["castY"] / 100f * H
         if (hypot(px - fx, py - fy) < 0.095f * H) return true
-        if (hypot(px - (fx + 0.146f * H), py - (fy + 0.153f * H)) < 0.10f * H) return true
+        if (hypot(px - (fx + 0.146f * H), py - (fy + 0.153f * H)) < 0.12f * H) return true
         val e = excl
         if (e[2] > 0 && realW > 0) {
             val k = W.toFloat() / realW
@@ -579,27 +593,29 @@ object Bot {
         }
     }
 
-    /** Controle PWM: porcentagem do período com o dedo pressionado. Segurar = caixa vai p/ direita. */
+    /**
+     * Controle com previsão: segura o dedo se o peixe (já corrigido pela velocidade relativa)
+     * estiver à direita do centro da caixa, solta se estiver à esquerda. Segurar = caixa vai p/ direita.
+     */
     private fun control(b: BarInfo, now: Long, s: BotService) {
         val bw = max(1f, (b.r - b.l).toFloat())
         val bc = (b.l + b.r) / 2f
         if (b.marker >= 0) { fishLast = b.marker.toFloat(); fishAge = 0 } else fishAge++
         val fish = if (fishLast >= 0f) fishLast else bc
-        val dt = ((now - pT) / 1000f).coerceIn(0.03f, 0.3f)
+        val dt = ((now - pT) / 1000f).coerceIn(0.02f, 0.3f)
         if (pT != 0L) {
-            vB = 0.6f * vB + 0.4f * ((bc - pBc) / bw / dt)
-            vF = 0.6f * vF + 0.4f * ((fish - pFish) / bw / dt)
+            vB = 0.5f * vB + 0.5f * ((bc - pBc) / bw / dt)
+            vF = 0.5f * vF + 0.5f * ((fish - pFish) / bw / dt)
         }
         pBc = bc
         pFish = fish
         pT = now
         val k = Cfg["strength"] / 100f
-        val bias = Cfg["bias"] / 100f
-        val duty = if (fishAge > 8) bias
-        else (bias + (1.4f * (fish - bc) / bw + 0.35f * (vF - vB)) * k).coerceIn(0f, 1f)
-        val period = 1000f / max(1, Cfg["fps"])
-        val ms = (duty * period).toLong()
-        if (ms >= 15) s.tap(realW * 0.68f, realH * 0.33f, if (duty > 0.93f) (period + 30).toLong() else ms)
+        val look = 0.18f * k                       // segundos de antecipação
+        val thr = (50 - Cfg["bias"]) / 100f        // equilíbrio: desloca o ponto de troca
+        val ep = (fish - bc) / bw + look * (vF - vB)
+        val want = fishAge <= 8 && ep > thr
+        s.setHold(want, realW * 0.68f, realH * 0.33f)
     }
 
     @Synchronized fun onFrame(p: Px?, now: Long) {
@@ -618,6 +634,7 @@ object Bot {
         val limit = Cfg["watchdog"] * 1000L * (if (st == MINI) 2 else 1)
         if ((st == CASTING || st == SHAKE || st == MINI) && now - since > limit) {
             status = "Watchdog: reiniciando"
+            s.releaseHold()
             s.forceFree()
             s.tap(Cfg["castX"] / 100f * realW, Cfg["castY"] / 100f * realH, 60)
             toCool(now, 1500)
@@ -652,10 +669,19 @@ object Bot {
                 val sh = shake
                 if (sh != null && !consumed && now >= nextTap) {
                     val pt = safePoint(sh, capW, capH)
-                    if (pt != null && s.tap(rx(pt[0]), ry(pt[1]), 50)) {
+                    val tl = 0.04f * capH
+                    val ignored = now < blUntil && hypot((sh.x - blX).toFloat(), (sh.y - blY).toFloat()) < tl
+                    if (pt != null && !ignored && s.tap(rx(pt[0]), ry(pt[1]), 50)) {
                         consumed = true
                         nextTap = now + Cfg["shakeDelay"]
-                        since = now // enquanto estiver agitando, o watchdog não dispara
+                        val same = lastTapX >= 0 &&
+                            hypot((pt[0] - lastTapX).toFloat(), (pt[1] - lastTapY).toFloat()) < tl
+                        if (same) sameCnt++ else { sameCnt = 0; since = now } // só "ganha tempo" se o botão mudou de lugar
+                        lastTapX = pt[0]
+                        lastTapY = pt[1]
+                        if (sameCnt >= 4) { // tocando sempre no mesmo ponto sem efeito: ignora esse ponto por 8 s
+                            blX = sh.x; blY = sh.y; blUntil = now + 8000; sameCnt = 0
+                        }
                     }
                 }
             }
@@ -666,11 +692,14 @@ object Bot {
                     lastSeen = now
                     lastFill = b.fill
                     if (p != null) control(b, now, s)
-                } else if (now - lastSeen > 900) {
-                    total++
-                    if (lastFill >= 0.7f) caught++
-                    status = "Fim do minigame"
-                    toCool(now, Cfg["cooldown"].toLong())
+                } else {
+                    s.releaseHold()
+                    if (now - lastSeen > 900) {
+                        total++
+                        if (lastFill >= 0.7f) caught++
+                        status = "Fim do minigame"
+                        toCool(now, Cfg["cooldown"].toLong())
+                    }
                 }
             }
 
@@ -724,7 +753,7 @@ class BotService : AccessibilityService() {
 
     // ---------- gestos (um por vez) ----------
     fun tap(x: Float, y: Float, ms: Long, done: (() -> Unit)? = null): Boolean {
-        if (busy) return false
+        if (busy || holdActive || stroke != null) return false
         busy = true
         busySince = SystemClock.uptimeMillis()
         busyMs = ms
@@ -757,8 +786,74 @@ class BotService : AccessibilityService() {
         if (busy && now - busySince > busyMs + 700) busy = false
     }
 
+    // ---------- segurar o dedo (minigame): traço contínuo em segmentos curtos ----------
+    private var stroke: GestureDescription.StrokeDescription? = null
+    private var holdWanted = false
+    private var holdActive = false
+    private var hx = 0f
+    private var hy = 0f
+
+    fun setHold(want: Boolean, x: Float, y: Float) {
+        main.post {
+            holdWanted = want
+            hx = x
+            hy = y
+            pump()
+        }
+    }
+
+    fun releaseHold() {
+        main.post {
+            holdWanted = false
+            pump()
+        }
+    }
+
+    private fun pump() {
+        if (holdActive) return
+        val cur = stroke
+        if (cur == null && !holdWanted) return
+        try {
+            val path = Path().apply { moveTo(hx, hy) }
+            val ending = cur != null && !holdWanted
+            val next = if (cur == null) {
+                GestureDescription.StrokeDescription(path, 0L, 60L, true)
+            } else if (holdWanted) {
+                cur.continueStroke(path, 0L, 60L, true)
+            } else {
+                cur.continueStroke(path, 0L, 10L, false)
+            }
+            holdActive = true
+            val ok = dispatchGesture(
+                GestureDescription.Builder().addStroke(next).build(),
+                object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        holdActive = false
+                        stroke = if (ending) null else next
+                        pump()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        holdActive = false
+                        stroke = null
+                    }
+                }, main
+            )
+            if (!ok) {
+                holdActive = false
+                stroke = null
+            }
+        } catch (e: Exception) {
+            holdActive = false
+            stroke = null
+        }
+    }
+
     fun forceFree() {
         busy = false
+        holdActive = false
+        stroke = null
+        holdWanted = false
     }
 
     // ---------- WakeLock ----------
@@ -1167,7 +1262,8 @@ class CaptureService : Service() {
             } catch (e: Throwable) {
                 Bot.status = "Erro: ${e.javaClass.simpleName}"
             }
-            val interval = 1000L / max(1, Cfg["fps"])
+            val fpsNow = if (Bot.fast) max(20, Cfg["fps"]) else max(1, Cfg["fps"])
+            val interval = 1000L / fpsNow
             val delay = max(10L, interval - (SystemClock.uptimeMillis() - t0))
             h?.postDelayed(this, if (Bot.playing || Bot.debug) delay else 250L)
         }

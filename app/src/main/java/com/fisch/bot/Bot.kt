@@ -151,19 +151,19 @@ object Vision {
     }
 
     /** Barra do minigame: caixa branca + marcador do peixe + progresso. null se a barra não está na tela. */
-    fun findBar(p: Px): BarInfo? {
+    fun findBar(p: Px, strict: Boolean = true): BarInfo? {
         val H = p.h
         val cx = p.w / 2
         val wm = 245 - Cfg["tol"]
         val minRun = (0.10f * H).toInt()
-        val maxRun = (0.60f * H).toInt()
+        val maxRun = (0.70f * H).toInt()
         val gap = (0.035f * H).toInt()
         val xa = cx - (0.42f * H).toInt()
         val xb = cx + (0.42f * H).toInt()
 
         // 1) acha a linha do topo da caixa branca (varredura vertical na ROI)
         var y = (0.76f * H).toInt()
-        val yEnd = (0.87f * H).toInt()
+        val yEnd = (0.822f * H).toInt() // abaixo disso começa a hotbar (borda branca = falso positivo)
         var yf = -1
         var run = intArrayOf(-1, -1)
         while (y <= yEnd) {
@@ -179,23 +179,29 @@ object Vision {
         val l = if (r2[0] >= 0) r2[0] else run[0]
         val r = if (r2[0] >= 0) r2[1] else run[1]
 
-        // 3) confirma a trilha escura dos dois lados da caixa (evita falso positivo com neve/areia)
-        val yt = yf + max(6, H / 100)
-        var ok = 0
-        var n = 0
-        var x = cx - (0.40f * H).toInt()
-        val xe = cx + (0.40f * H).toInt()
-        while (x <= xe) {
-            if (x < l - 4 || x > r + 4) {
-                n++
-                val c = p.at(x, yt)
-                val mx = max(cr(c), max(cg(c), cb(c)))
-                val mn = min(cr(c), min(cg(c), cb(c)))
-                if (lum(c) <= 120 && mx - mn <= 45) ok++
+        // 3) corpo da caixa: a borda branca da hotbar é só uma linha fina, a caixa tem altura
+        val yb = yf + (0.03f * H).toInt()
+        if (!isWhite(p.at(l + 8, yb), wm - 10) && !isWhite(p.at(r - 8, yb), wm - 10)) return null
+
+        // 4) trilha escura dos dois lados (só na detecção estrita; dentro do minigame é dispensada)
+        if (strict) {
+            val yt = yf + max(6, H / 100)
+            var ok = 0
+            var n = 0
+            var x = cx - (0.40f * H).toInt()
+            val xe = cx + (0.40f * H).toInt()
+            while (x <= xe) {
+                if (x < l - 4 || x > r + 4) {
+                    n++
+                    val c = p.at(x, yt)
+                    val mx = max(cr(c), max(cg(c), cb(c)))
+                    val mn = min(cr(c), min(cg(c), cb(c)))
+                    if (lum(c) <= 140 && mx - mn <= 50) ok++
+                }
+                x += 3
             }
-            x += 3
+            if (n < 8 || ok < n * 0.6f) return null
         }
-        if (n < 8 || ok < n * 0.8f) return null
 
         // 4) marcador do peixe: pixels diferentes do esperado em duas linhas perto do topo
         //    (dentro da caixa = buraco escuro no branco; fora = qualquer coisa que não seja trilha)
@@ -263,7 +269,7 @@ object Vision {
         return BarInfo(l, r, yf, found, fill.coerceIn(0f, 1f))
     }
 
-    private fun votes(p: Px, x: Int, y: Int, R: Int, d: Int, dr: Int, need: Int): Int {
+    private fun votes(p: Px, x: Int, y: Int, R: Int, d: Int, mg: Int, need: Int): Int {
         var v = 0
         var miss = 0
         for (k in 0 until N) {
@@ -272,15 +278,19 @@ object Vision {
             val sa = SIN[i]
             val inL = lum(p.at(x + ((R - d) * ca).toInt(), y + ((R - d) * sa).toInt()))
             val outL = lum(p.at(x + ((R + d) * ca).toInt(), y + ((R + d) * sa).toInt()))
-            var ringL = 0
-            var o = -6
-            while (o <= 6) {
-                val l = lum(p.at(x + ((R + o) * ca).toInt(), y + ((R + o) * sa).toInt()))
-                if (l > ringL) ringL = l
-                o += 2
+            // miolo escurecido: fora claramente mais claro que dentro
+            var hit = outL - inL >= max(mg, outL / 4)
+            if (!hit) {
+                // fundo escuro: o anel fino tem de ser bem mais claro que os dois lados
+                var ringL = 0
+                var o = -4
+                while (o <= 4) {
+                    val l = lum(p.at(x + ((R + o) * ca).toInt(), y + ((R + o) * sa).toInt()))
+                    if (l > ringL) ringL = l
+                    o += 2
+                }
+                hit = ringL >= max(inL, outL) + 45
             }
-            // anel mais claro que dentro e fora OU borda "fora mais claro que dentro" (miolo escurecido)
-            val hit = (ringL >= max(inL, outL) + 12) || (outL - inL >= dr + 10)
             if (hit) v++ else {
                 miss++
                 if (miss > N - need) return v
@@ -289,32 +299,60 @@ object Vision {
         return v
     }
 
+    /** O miolo do botão tem o texto "AGITAR" claro sobre fundo escuro, numa faixa horizontal central. */
+    private fun hasText(p: Px, x: Int, y: Int, R: Int): Boolean {
+        val base = IntArray(6)
+        val angs = intArrayOf(45, 135, 225, 315, 90, 270)
+        for (a in angs.indices) {
+            val rad = angs[a] * PI / 180.0
+            base[a] = lum(p.at(x + (0.6f * R * cos(rad)).toInt(), y + (0.6f * R * sin(rad)).toInt()))
+        }
+        base.sort()
+        val ref = base[1] // robusto contra o texto da isca por cima
+        var cnt = 0
+        val hy = (0.2f * R).toInt()
+        val hx = (0.78f * R).toInt()
+        var yy = -hy
+        while (yy <= hy) {
+            var xx = -hx
+            while (xx <= hx) {
+                val l = lum(p.at(x + xx, y + yy))
+                if (l >= ref + 55 && l >= 110) cnt++
+                xx += 2
+            }
+            yy += 2
+        }
+        return cnt >= 12
+    }
+
     /**
-     * Botão circular "AGITAR": procura um anel (círculo) de raio ~0,088*altura.
-     * Não depende de ler o texto, então a sobreposição do texto da isca não atrapalha.
+     * Botão circular "AGITAR": anel de raio ~0,088*altura, miolo escuro e texto claro.
+     * Critério estrito (poucos falsos positivos) mas tolerante a oclusão (18 de 32 ângulos bastam).
      */
     fun findShake(p: Px): ShakeInfo? {
         val H = p.h
         val W = p.w
         val R = (0.088f * H).toInt()
         val d = max(6, (0.011f * H).toInt())
-        val dr = 24 - Cfg["tol"] / 2
-        val need = 24 - Cfg["tol"] / 10
+        val mg = max(10, 20 - Cfg["tol"] / 3)
+        val need = 20 - Cfg["tol"] / 8
         val step = max(8, H / 52)
 
+        // overlay do bot (margem pequena: só o centro do candidato é excluído)
         val k = if (Bot.realW > 0) W.toFloat() / Bot.realW else 1f
         val e = Bot.excl
         val hasEx = e[2] > 0
-        val ex0 = (e[0] * k).toInt() - R
-        val ey0 = (e[1] * k).toInt() - R
-        val ex1 = ((e[0] + e[2]) * k).toInt() + R
-        val ey1 = ((e[1] + e[3]) * k).toInt() + R
-        // botões fixos do Roblox/Fisch (pesca e pulo) são círculos parecidos: ignorar
-        val fx = W - (0.396f * H).toInt()
-        val fy = (0.70f * H).toInt()
-        val jx = W - (0.25f * H).toInt()
-        val jy = (0.854f * H).toInt()
-        val er = (0.17f * H).toInt()
+        val m = (0.2f * R).toInt()
+        val ex0 = (e[0] * k).toInt() - m
+        val ey0 = (e[1] * k).toInt() - m
+        val ex1 = ((e[0] + e[2]) * k).toInt() + m
+        val ey1 = ((e[1] + e[3]) * k).toInt() + m
+        // os botões fixos de pesca e pulo também são círculos: ignora só o centro deles
+        val fx = (Cfg["castX"] / 100f * W).toInt()
+        val fy = (Cfg["castY"] / 100f * H).toInt()
+        val jx = fx + (0.146f * H).toInt()
+        val jy = fy + (0.153f * H).toInt()
+        val er = (0.55f * R).toInt()
 
         var bx = -1
         var by = -1
@@ -331,8 +369,8 @@ object Vision {
                     sq(x - fx) + sq(y - fy) < er * er ||
                     sq(x - jx) + sq(y - jy) < er * er
                 if (!skip) {
-                    val v = votes(p, x, y, R, d, dr, need)
-                    if (v >= need && v > bv) { bv = v; bx = x; by = y }
+                    val v = votes(p, x, y, R, d, mg, need)
+                    if (v >= need && v > bv && hasText(p, x, y, R)) { bv = v; bx = x; by = y }
                 }
                 x += step
             }
@@ -346,7 +384,7 @@ object Vision {
         while (y2 <= by + step) {
             var x2 = bx - step
             while (x2 <= bx + step) {
-                val v = votes(p, x2, y2, R, d, dr, 0)
+                val v = votes(p, x2, y2, R, d, mg, 0)
                 if (v > bv) { bv = v; rx = x2; ry = y2 }
                 x2 += 2
             }
@@ -471,13 +509,30 @@ object Bot {
     private fun rx(x: Int) = x * realW.toFloat() / max(1, capW)
     private fun ry(y: Int) = y * realH.toFloat() / max(1, capH)
 
-    /** Ponto de toque dentro do círculo, longe do texto da isca e da hotbar. */
-    private fun safePoint(s: ShakeInfo, W: Int, H: Int): IntArray {
+    /** Regiões onde NUNCA tocamos: HUD do Roblox, hotbar, texto da isca, botões de pesca/pulo e o overlay do bot. */
+    private fun blocked(px: Int, py: Int, W: Int, H: Int): Boolean {
         val cx = W / 2
-        val danger = arrayOf(
-            intArrayOf(cx - (0.43f * H).toInt(), (0.665f * H).toInt(), cx + (0.43f * H).toInt(), (0.835f * H).toInt()),
-            intArrayOf((0.18f * W).toInt(), (0.83f * H).toInt(), (0.82f * W).toInt(), H)
-        )
+        if (py < (0.14f * H).toInt()) return true
+        if (px < (0.26f * H).toInt() && py < (0.42f * H).toInt()) return true
+        if (px < (0.20f * H).toInt() && py > (0.75f * H).toInt()) return true
+        if (py >= (0.83f * H).toInt()) return true
+        if (abs(px - cx) <= (0.43f * H).toInt() && py >= (0.665f * H).toInt()) return true
+        val fx = Cfg["castX"] / 100f * W
+        val fy = Cfg["castY"] / 100f * H
+        if (hypot(px - fx, py - fy) < 0.095f * H) return true
+        if (hypot(px - (fx + 0.146f * H), py - (fy + 0.153f * H)) < 0.10f * H) return true
+        val e = excl
+        if (e[2] > 0 && realW > 0) {
+            val k = W.toFloat() / realW
+            if (px >= (e[0] * k).toInt() - 10 && px <= ((e[0] + e[2]) * k).toInt() + 10 &&
+                py >= (e[1] * k).toInt() - 10 && py <= ((e[1] + e[3]) * k).toInt() + 10
+            ) return true
+        }
+        return false
+    }
+
+    /** Ponto de toque dentro do círculo que não esteja em região bloqueada. null = não toca. */
+    private fun safePoint(s: ShakeInfo, W: Int, H: Int): IntArray? {
         val rr = s.r * 0.62f
         val offs = arrayOf(
             floatArrayOf(0f, 0f), floatArrayOf(0f, -rr), floatArrayOf(-rr, 0f), floatArrayOf(rr, 0f),
@@ -486,11 +541,9 @@ object Bot {
         for (o in offs) {
             val px = s.x + o[0].toInt()
             val py = s.y + o[1].toInt()
-            var bad = false
-            for (z in danger) if (px >= z[0] && px <= z[2] && py >= z[1] && py <= z[3]) bad = true
-            if (!bad) return intArrayOf(px, py)
+            if (!blocked(px, py, W, H)) return intArrayOf(px, py)
         }
-        return intArrayOf(s.x, s.y - rr.toInt())
+        return null
     }
 
     private fun analyze(p: Px) {
@@ -501,7 +554,7 @@ object Bot {
             return
         }
         consumed = false
-        val b = Vision.findBar(p)
+        val b = Vision.findBar(p, st != MINI)
         bar = b
         if (b != null && b.marker >= 0) Vision.lastMarker = b.marker
         prevShake = shake
@@ -518,7 +571,9 @@ object Bot {
         val sh = shake
         if (sh != null) {
             val pt = safePoint(sh, p.w, p.h)
-            g.shX = sh.x; g.shY = sh.y; g.tpX = pt[0]; g.tpY = pt[1]
+            g.shX = sh.x; g.shY = sh.y
+            g.tpX = pt?.get(0) ?: -1
+            g.tpY = pt?.get(1) ?: -1
         } else {
             g.shX = -1; g.shY = -1; g.tpX = -1; g.tpY = -1
         }
@@ -544,7 +599,7 @@ object Bot {
         else (bias + (1.4f * (fish - bc) / bw + 0.35f * (vF - vB)) * k).coerceIn(0f, 1f)
         val period = 1000f / max(1, Cfg["fps"])
         val ms = (duty * period).toLong()
-        if (ms >= 15) s.tap(realW * 0.5f, realH * 0.40f, if (duty > 0.93f) (period + 30).toLong() else ms)
+        if (ms >= 15) s.tap(realW * 0.68f, realH * 0.33f, if (duty > 0.93f) (period + 30).toLong() else ms)
     }
 
     @Synchronized fun onFrame(p: Px?, now: Long) {
@@ -596,15 +651,11 @@ object Bot {
                 status = "Agitando"
                 val sh = shake
                 if (sh != null && !consumed && now >= nextTap) {
-                    val pv = prevShake
-                    val confirmed = sh.votes >= 28 ||
-                        (pv != null && hypot((pv.x - sh.x).toFloat(), (pv.y - sh.y).toFloat()) < 0.05f * capH)
-                    if (confirmed) {
-                        val pt = safePoint(sh, capW, capH)
-                        if (s.tap(rx(pt[0]), ry(pt[1]), 40)) {
-                            consumed = true
-                            nextTap = now + Cfg["shakeDelay"]
-                        }
+                    val pt = safePoint(sh, capW, capH)
+                    if (pt != null && s.tap(rx(pt[0]), ry(pt[1]), 50)) {
+                        consumed = true
+                        nextTap = now + Cfg["shakeDelay"]
+                        since = now // enquanto estiver agitando, o watchdog não dispara
                     }
                 }
             }
@@ -615,7 +666,7 @@ object Bot {
                     lastSeen = now
                     lastFill = b.fill
                     if (p != null) control(b, now, s)
-                } else if (now - lastSeen > 450) {
+                } else if (now - lastSeen > 900) {
                     total++
                     if (lastFill >= 0.7f) caught++
                     status = "Fim do minigame"
@@ -748,6 +799,7 @@ class BotService : AccessibilityService() {
             Cfg.load(this)
             Bot.start()
             acquireWake()
+            panel?.visibility = View.GONE // o painel aberto cobre parte da tela e atrapalha a leitura
         }
     }
 
@@ -976,8 +1028,10 @@ class DebugView(c: Context) : View(c) {
         if (g.shX >= 0) {
             cross(g.shX * sx, g.shY * sy, 0xFFFFEB3B.toInt(), "Agitar")
             p.style = Paint.Style.FILL
-            p.color = 0xFF00E5FF.toInt()
-            cv.drawCircle(g.tpX * sx, g.tpY * sy, 9f, p)
+            if (g.tpX >= 0) {
+                p.color = 0xFF00E5FF.toInt()
+                cv.drawCircle(g.tpX * sx, g.tpY * sy, 9f, p)
+            }
         }
         p.style = Paint.Style.FILL
         p.color = Color.WHITE

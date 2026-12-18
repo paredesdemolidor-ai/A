@@ -111,13 +111,14 @@ private fun cg(c: Int) = (c shr 8) and 255
 private fun cb(c: Int) = c and 255
 private fun lum(c: Int) = (cr(c) * 3 + cg(c) * 6 + cb(c)) / 10
 private fun isWhite(c: Int, m: Int) = cr(c) >= m && cg(c) >= m && cb(c) >= m
+private fun chroma(c: Int) = max(cr(c), max(cg(c), cb(c))) - min(cr(c), min(cg(c), cb(c)))
 private fun sq(v: Int) = v * v
 
 /** A caixa do minigame fica vermelha/marrom quando o peixe está fora dela. */
 private fun isRed(c: Int) = cr(c) >= 85 && cr(c) - cg(c) >= 28 && cr(c) - cb(c) >= 22
 
 /** Maior sequência de pixels brancos na linha y (une buracos de até `gap` px). Retorna [ini, fim] ou [-1,-1]. */
-private fun whiteRun(p: Px, y: Int, xa: Int, xb: Int, wm: Int, gap: Int, box: Boolean = false): IntArray {
+private fun whiteRun(p: Px, y: Int, xa: Int, xb: Int, wm: Int, gap: Int, mode: Int = 0): IntArray {
     var s = -1
     var last = -1
     var bs = -1
@@ -125,7 +126,7 @@ private fun whiteRun(p: Px, y: Int, xa: Int, xb: Int, wm: Int, gap: Int, box: Bo
     var x = xa
     while (x <= xb) {
         val c = p.at(x, y)
-        if (isWhite(c, wm) || (box && isRed(c))) {
+        if (isWhite(c, wm) || (mode >= 1 && isRed(c)) || (mode == 2 && !(lum(c) <= 62 && chroma(c) <= 28))) {
             if (s < 0) s = x
             last = x
         } else if (s >= 0 && x - last > gap) {
@@ -163,8 +164,10 @@ object Vision {
         val minRun = (0.10f * H).toInt()
         val maxRun = (0.70f * H).toInt()
         val gap = (0.035f * H).toInt()
-        val xa = cx - (0.44f * H).toInt()
-        val xb = cx + (0.44f * H).toInt()
+        val mode = if (strict) 1 else 2 // dentro do minigame a caixa pode ter qualquer cor
+        val half = if (strict) 0.44f else 0.405f
+        val xa = cx - (half * H).toInt()
+        val xb = cx + (half * H).toInt()
 
         // 1) acha a linha do topo da caixa branca (varredura vertical na ROI)
         var y = (0.76f * H).toInt()
@@ -172,7 +175,7 @@ object Vision {
         var yf = -1
         var run = intArrayOf(-1, -1)
         while (y <= yEnd) {
-            val rr = whiteRun(p, y, xa, xb, wm, gap, true)
+            val rr = whiteRun(p, y, xa, xb, wm, gap, mode)
             if (rr[0] >= 0 && (rr[1] - rr[0]) in minRun..maxRun) { yf = y; run = rr; break }
             y += 2
         }
@@ -180,7 +183,7 @@ object Vision {
 
         // 2) re-mede as bordas um pouco abaixo (evita os cantos arredondados)
         val yr = yf + max(3, H / 180)
-        val r2 = whiteRun(p, yr, xa, xb, wm, gap, true)
+        val r2 = whiteRun(p, yr, xa, xb, wm, gap, mode)
         val l = if (r2[0] >= 0) r2[0] else run[0]
         val r = if (r2[0] >= 0) r2[1] else run[1]
 
@@ -188,7 +191,11 @@ object Vision {
         val yb = yf + (0.03f * H).toInt()
         val c1 = p.at(l + 8, yb)
         val c2 = p.at(r - 8, yb)
-        if (!(isWhite(c1, wm - 10) || isRed(c1)) && !(isWhite(c2, wm - 10) || isRed(c2))) return null
+        fun bodyOk(c: Int) = if (strict) (isWhite(c, wm - 10) || isRed(c)) else !(lum(c) <= 62 && chroma(c) <= 28)
+        val ok1 = bodyOk(c1)
+        val ok2 = bodyOk(c2)
+        if (!ok1 && !ok2) return null
+        val bref = if (ok1) c1 else c2
 
         // 4) trilha escura dos dois lados (só na detecção estrita; dentro do minigame é dispensada)
         if (strict) {
@@ -234,7 +241,7 @@ object Vision {
         }
 
         fun cand(c: Int, px: Int): Boolean {
-            if (px in (l + 3)..(r - 3)) return !(isWhite(c, wm - 15) || isRed(c))
+            if (px in (l + 3)..(r - 3)) return abs(cr(c) - cr(bref)) + abs(cg(c) - cg(bref)) + abs(cb(c) - cb(bref)) > 70
             if (px < l - 3 || px > r + 3) {
                 val mx = max(cr(c), max(cg(c), cb(c)))
                 val mn = min(cr(c), min(cg(c), cb(c)))
@@ -469,6 +476,23 @@ object Bot {
     private var blX = -1
     private var blY = -1
     private var blUntil = 0L
+    private val logBuf = java.util.ArrayDeque<String>()
+    private var miniFrames = 0
+    private var markerFrames = 0
+    private var tapsOk = 0
+    private var tapsBusy = 0
+    private var miniStart = 0L
+    private var shakeTaps = 0
+
+    fun log(msg: String) {
+        synchronized(logBuf) {
+            logBuf.add("%.1f %s".format(SystemClock.uptimeMillis() / 1000f, msg))
+            while (logBuf.size > 150) logBuf.removeFirst()
+        }
+    }
+
+    fun dumpLog(): String = synchronized(logBuf) { logBuf.joinToString("\n") }
+    fun clearLog() = synchronized(logBuf) { logBuf.clear() }
 
     /** true durante o minigame: a leitura sobe para 20 FPS (só lê a barra, é leve). */
     val fast: Boolean get() = playing && st == MINI
@@ -524,6 +548,13 @@ object Bot {
         fishLast = -1f
         fishAge = 0
         Vision.lastMarker = -1
+        miniFrames = 0
+        markerFrames = 0
+        tapsOk = 0
+        tapsBusy = 0
+        miniStart = now
+        log("minigame início (agitou $shakeTaps x)")
+        shakeTaps = 0
     }
 
     private fun rx(x: Int) = x * realW.toFloat() / max(1, capW)
@@ -617,6 +648,8 @@ object Bot {
         pBc = bc
         pFish = fish
         pT = now
+        miniFrames++
+        if (b.marker >= 0) markerFrames++
         val k = Cfg["strength"] / 100f
         val bias = Cfg["bias"] / 100f
 
@@ -630,7 +663,9 @@ object Bot {
             else (bias + (1.4f * (fish - bc) / bw + 0.35f * (vF - vB)) * k).coerceIn(0f, 1f)
             val period = 1000f / max(1, Cfg["fps"])
             val ms = (duty * period).toLong()
-            if (ms >= 15) s.tap(realW * 0.5f, realH * 0.40f, if (duty > 0.93f) (period + 30).toLong() else ms)
+            if (ms >= 15) {
+                if (s.tap(realW * 0.5f, realH * 0.40f, if (duty > 0.93f) (period + 30).toLong() else ms)) tapsOk++ else tapsBusy++
+            }
         }
     }
 
@@ -649,6 +684,7 @@ object Bot {
         // Watchdog: preso em um estado por tempo demais -> toque de reset e recomeça
         val limit = Cfg["watchdog"] * 1000L * (if (st == MINI) 2 else 1)
         if ((st == CASTING || st == SHAKE || st == MINI) && now - since > limit) {
+            log("watchdog no estado $st")
             status = "Watchdog: reiniciando"
             s.releaseHold()
             s.forceFree()
@@ -669,6 +705,7 @@ object Bot {
                     return
                 }
                 status = "Arremessando"
+                log("arremessando")
                 val ok = s.tap(
                     Cfg["castX"] / 100f * realW,
                     Cfg["castY"] / 100f * realH,
@@ -689,6 +726,7 @@ object Bot {
                     val ignored = now < blUntil && hypot((sh.x - blX).toFloat(), (sh.y - blY).toFloat()) < tl
                     if (pt != null && !ignored && s.tap(rx(pt[0]), ry(pt[1]), 50)) {
                         consumed = true
+                        shakeTaps++
                         nextTap = now + Cfg["shakeDelay"]
                         val same = lastTapX >= 0 &&
                             hypot((pt[0] - lastTapX).toFloat(), (pt[1] - lastTapY).toFloat()) < tl
@@ -707,12 +745,14 @@ object Bot {
                 if (b != null) {
                     lastSeen = now
                     lastFill = b.fill
+                    if (b.marker < 0) status = "Minigame · sem marcador"
                     if (p != null) control(b, now, s)
                 } else {
                     s.releaseHold()
                     if (now - lastSeen > 900) {
                         total++
                         if (lastFill >= 0.7f) caught++
+                        log("fim minigame: ${(now - miniStart) / 1000f}s frames=$miniFrames marcador=${if (miniFrames > 0) markerFrames * 100 / miniFrames else 0}% taps=$tapsOk ocupado=$tapsBusy progresso=${(lastFill * 100).toInt()}%")
                         status = "Fim do minigame"
                         toCool(now, Cfg["cooldown"].toLong())
                     }
@@ -799,7 +839,7 @@ class BotService : AccessibilityService() {
     }
 
     fun unstick(now: Long) {
-        if (busy && now - busySince > busyMs + 700) busy = false
+        if (busy && now - busySince > busyMs + 300) busy = false
     }
 
     // ---------- segurar o dedo (minigame): traço contínuo em segmentos curtos ----------

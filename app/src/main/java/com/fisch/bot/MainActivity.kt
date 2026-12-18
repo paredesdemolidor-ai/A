@@ -322,6 +322,28 @@ class SettingsActivity : Activity() {
         }
         col.addView(reset, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(12) })
 
+        val copy = Button(this).apply {
+            text = "Copiar log do último uso"
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = roundBg(0xFF7C3AED.toInt(), 14)
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("log", Bot.dumpLog()))
+                Toast.makeText(this@SettingsActivity, "Log copiado. Cole na conversa.", Toast.LENGTH_LONG).show()
+            }
+        }
+        col.addView(copy, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(12) })
+
+        val clear = Button(this).apply {
+            text = "Limpar log"
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = roundBg(0xFF475569.toInt(), 14)
+            setOnClickListener { Bot.clearLog() }
+        }
+        col.addView(clear, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(12) })
+
         scroll.addView(col)
         setContentView(scroll)
     }
